@@ -6,6 +6,7 @@ import pandas as pd
 API_KEY = ""
 CONTRACTS_URL = "https://api.massive.com/futures/v1/contracts"  # check exact path in docs
 AGGS_URL = "https://api.massive.com/futures/v1/aggs"
+ROLL_BUSINESS_DAYS = 5  # switch to the next contract this many business days before expiry
 
 def get_contract_chain(product_code, start_date, end_date):
     """Auto-fetch every contract for a product that overlaps [start_date, end_date],
@@ -13,6 +14,8 @@ def get_contract_chain(product_code, start_date, end_date):
     params = {
         "product_code": product_code,
         "limit": 1000,
+        "date.gte": start_date,
+        "date.lte": end_date,
         "last_trade_date.gte": start_date,
         "first_trade_date.lte": end_date,
         "sort": "date.asc",
@@ -25,29 +28,32 @@ def get_contract_chain(product_code, start_date, end_date):
         resp.raise_for_status()
         data = resp.json()
         results.extend(data.get("results", []))
-        #url = data.get("next_url")
-        #params = {"apiKey": API_KEY}
-        if True:
-            break
+        url = data.get("next_url")
+        params = {"apiKey": API_KEY}
 
     df = pd.DataFrame(results)
-    df = df[~df["ticker"].str.contains(r"[:\-]")]
 
-    first_contract_to_overlap_with_range_start = df["first_trade_date"] <= start_date and df["last_trade_date"] >= start_date
-    first_contract_to_overlap_with_range_end =  df["first_trade_date"] <= end_date and df["last_trade_date"] >= end_date
-    contracts_in_between = df["first_trade_date"] <= end_date and df["last_trade_date"] <= end_date
-    df = df[~(first_contract_to_overlap_with_range_start || first_contract_to_overlap_with_range_end || contracts_in_between)]
-    return df.sort_values("first_trade_date").reset_index(drop=True)
+    # Drop non-unique tickers
+    contracts = df[~df["ticker"].str.contains(r"[:\-]")].drop_duplicates("ticker")
 
+    # Keep essential columns only, filter by last_trade_date
+    contracts = contracts[["ticker", "first_trade_date", "last_trade_date"]].sort_values("last_trade_date").reset_index(drop=True)
+    contracts_ending_after_end_date_mask = contracts["last_trade_date"] >= end_date
+    contracts = contracts.loc[:contracts_ending_after_end_date_mask.idxmax()] if contracts_ending_after_end_date_mask.any() else contracts
 
-def derive_roll_dates(contracts_df, days_before_expiry=5):
-    """Roll N business days before each contract's last_trade_date (standard practice)."""
-    roll_dates = []
-    for i in range(len(contracts_df) - 1):
-        last_trade = pd.Timestamp(contracts_df.iloc[i]["last_trade_date"])
-        roll_date = (last_trade - pd.tseries.offsets.BDay(days_before_expiry)).normalize()
-        roll_dates.append(roll_date)
-    return roll_dates
+    # Convert to a map with final tickers and date ranges
+    rolled_back_end_dates = (pd.to_datetime(contracts["last_trade_date"]) - pd.tseries.offsets.BDay(ROLL_BUSINESS_DAYS)).dt.normalize()
+
+    interval_ends = rolled_back_end_dates.copy()
+    interval_ends.iloc[-1] = pd.Timestamp(end_date)
+
+    interval_starts = rolled_back_end_dates.shift(1) + pd.Timedelta(days=1)
+    interval_starts.iloc[0] = pd.Timestamp(start_date)
+
+    return {
+        ticker: (start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d"))
+        for ticker, start, end in zip(contracts["ticker"], interval_starts, interval_ends)
+    }
 
 
 def fetch_contract_aggregate_bar_data(ticker, resolution="1min", start=None, end=None, limit=50000):
@@ -79,7 +85,7 @@ def fetch_contract_aggregate_bar_data(ticker, resolution="1min", start=None, end
     return df.sort_values("window_start").reset_index(drop=True)
 
 
-def stitch_contracts(tickers, roll_dates, resolution="1min"):
+def stitch_contracts(contract_chain, resolution="1min"):
     dfs = [fetch_contract_aggregate_bar_data(t, resolution=resolution) for t in tickers]
 
     segments = []
@@ -117,10 +123,8 @@ def stitch_contracts(tickers, roll_dates, resolution="1min"):
 
 def build_continuous_series(product_code, start_date, end_date, resolution="1min"):
     """One call: give a product (e.g. 'ES') and a date range, get back a stitched series."""
-    contracts_df = get_contract_chain(product_code, start_date, end_date)
-    tickers = contracts_df["ticker"].tolist()
-    roll_dates = derive_roll_dates(contracts_df)
-    return stitch_contracts(tickers, roll_dates, resolution=resolution)
+    contracts_chain = get_contract_chain(product_code, start_date, end_date)
+    return stitch_contracts(contracts_chain, resolution=resolution)
 
 
 def main(argv=None):
