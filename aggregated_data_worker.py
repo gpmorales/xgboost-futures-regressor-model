@@ -1,7 +1,4 @@
-from datetime import datetime, timezone
 import sys
-from time import sleep
-
 import requests
 import pandas as pd
 from pandas import DataFrame
@@ -36,7 +33,6 @@ def get_product_contract_chain(product_code, start_date, end_date) -> dict:
     results.extend(data.get("results", []))
     url = data.get("next_url")
     params = { "apiKey": API_KEY }
-    break
 
   df = pd.DataFrame(results)
 
@@ -102,11 +98,12 @@ def compute_contract_price_offset(contract_chain, resolution="1min") -> dict:
     ).json()
 
     curr_contract_close_price = curr_contract_data['results'][0]['close']
-    print(f'Ci-1 final bar timestamp:   {datetime.fromtimestamp(prev_contract_data['results'][0]['window_start'] / 1_000_000_000, tz=timezone.utc)}')
-    print(f'Ci-1 final bar close price: ${prev_contract_final_close_price}')
 
-    print(f'Ci same bar timestamp:      {datetime.fromtimestamp(curr_contract_data['results'][0]['window_start'] / 1_000_000_000, tz=timezone.utc)}')
-    print(f'Ci same bar close price:    ${curr_contract_close_price}\n')
+    #print(f'Ci-1 final bar timestamp:   {datetime.fromtimestamp(prev_contract_data['results'][0]['window_start'] / 1_000_000_000, tz=timezone.utc)}')
+    #print(f'Ci-1 final bar close price: ${prev_contract_final_close_price}')
+
+    #print(f'Ci same bar timestamp:      {datetime.fromtimestamp(curr_contract_data['results'][0]['window_start'] / 1_000_000_000, tz=timezone.utc)}')
+    #print(f'Ci same bar close price:    ${curr_contract_close_price}\n')
 
     # accumulate the prev applied offsets to this current gap
     curr_gap = curr_contract_close_price - prev_contract_final_close_price
@@ -114,32 +111,34 @@ def compute_contract_price_offset(contract_chain, resolution="1min") -> dict:
 
     # use raw gap values, ensure values are inverted before adding them to contracts
     price_offsets[contract_chain_entries[i][0]] = curr_gap
-    sleep(60)
 
-  print(price_offsets)
   return price_offsets
 
 
-def build_continuous_series(ticker, start_date, end_date, resolution="1min", limit=10_000):
-  #contract_chain = get_contract_chain(ticker, start_date, end_date)
-  contract_chain = {
-    'YMH5': ('2025-01-01', '2025-03-14'),
-    'YMM5': ('2025-03-15', '2025-06-13'),
-    'YMU5': ('2025-06-14', '2025-09-12'),
-    'YMZ5': ('2025-09-13', '2025-12-12'),
-    'YMH6': ('2025-12-13', '2026-01-01')
-  }
+def build_continuous_series(product_code, start_date, end_date, resolution="1min", limit=10_000):
+  # Grab the chain of contract tickers and corresponding date ranges
+  contract_chain = get_product_contract_chain(product_code, start_date, end_date)
+  print(contract_chain)
 
+  # Compute the offset to ensure normalized ohlc values
   contract_price_offsets = compute_contract_price_offset(contract_chain=contract_chain, resolution=resolution)
+  print(contract_price_offsets)
 
   df = pd.DataFrame()
+  contract_chain_entries = list(contract_chain.items())
+  for i, (contract_ticker, contract_date_range) in enumerate(contract_chain_entries):
 
-  for (ticker, contract_date_range) in contract_chain.items():
+    if i < len(contract_chain_entries) - 1:
+      next_contract_start_date = contract_chain_entries[i + 1][1][0]
+    else:
+      next_contract_start_date = (pd.Timestamp(contract_date_range[1]) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
 
-    url = f"{AGGS_URL}/{ticker}"
+    url = f"{AGGS_URL}/{contract_ticker}"
     params = {
       "resolution": resolution,
       "limit": limit,
+      "window_start.gte": contract_date_range[0],
+      "window_start.lt": next_contract_start_date,
       "sort": "window_start.asc",
       "apiKey": API_KEY,
     }
@@ -153,11 +152,14 @@ def build_continuous_series(ticker, start_date, end_date, resolution="1min", lim
       url = data.get("next_url")
       params = {"apiKey": API_KEY}
 
+    if not results:
+      continue
+
     # for each contract slice of data, apply offset using vector operations on dataframe
     sub_df = pd.DataFrame(results)
     ohlc_cols = ['open', 'high', 'low', 'close']
-    sub_df[ohlc_cols] -= contract_price_offsets[ticker]
-    sub_df['dollar_volume'] -= contract_price_offsets[ticker] * sub_df['volume']
+    sub_df[ohlc_cols] -= contract_price_offsets[contract_ticker]
+    sub_df['dollar_volume'] -= contract_price_offsets[contract_ticker] * sub_df['volume']
     sub_df = sub_df.drop(['ticker'], axis=1)
 
     df = pd.concat([df, sub_df])
@@ -167,8 +169,6 @@ def build_continuous_series(ticker, start_date, end_date, resolution="1min", lim
 
   df["window_start"] = pd.to_datetime(df["window_start"], unit="ns")
   df = df.sort_values("window_start").reset_index(drop=True)
-  print(df.head())
-  print(df.tail())
   return df
 
 
@@ -205,7 +205,8 @@ def main(argv=None):
   ticker = "YM"
 
   contract_continuous_series = build_continuous_series(ticker, start_date, end_date, resolution=bar_resolution)
-  training_data = build_input_features(contract_continuous_series)
+  contract_continuous_series.to_csv(f'./historical_data/{ticker}-FROM-{start_date}-TO-{end_date}.csv')
+  #training_data = build_input_features(contract_continuous_series)
 
 
 if __name__ == "__main__":
