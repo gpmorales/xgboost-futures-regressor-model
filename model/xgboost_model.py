@@ -66,9 +66,67 @@
   tree2 gives +0.0003   0.0011        0.0001   <- still owed
   tree3 gives +0.0001   0.0012        0.0000   <- paid
 
-  ==== Building the Tree ====
-  The same process used for classic DTs. Start with the root node. Try every
-  input feature X_i which leads to the maximal residual gain. Split the dataset by X_i and greedily find the input
-  feature to split on.
+
+  ==== Building the XGBoost Tree ====
+
+  The same greedy, recursive process used for classic DTs. Only the scoring function changes.
+
+  Every row carries its own residual (res_i). Tree 1 has no previous trees, so every pred_i is BASE_SCORE:
+
+  *** residual_i = y_i - BASE_SCORE
+
+  All rows start in the root. To split a node:
+    1. Pick a feature X_j.
+    2. Sort the node's rows by X_j, then walk every threshold that sits between two adjacent values.
+    3. Score each threshold with GAIN (below).
+    4. Repeat for every feature. Keep the single best (feature, threshold) pair.
+    5. Recurse on the left rows and on the right rows.
+
+  This is greedy. The root split is chosen once and never revisited, even if a later split makes it look wrong.
+
+  ==== Scoring a Split ====
+
+  SIMILARITY replaces entropy. It is computed per group of rows:
+
+  *** SIMILARITY = (sum of residuals)^2 / (count + LAMBDA)
+
+  NOTE: Both the magnitude (sum squared) and tightness (sum) of the residuals is captured by this computation
+  The sum is squared BEFORE it is divided. That is what rewards tightness. Residuals of one sign accumulate and are then
+  squared, so the score grows fast. Mixed signs cancel toward zero first, so the score stays small.
+
+  *** GAIN = SIMILARITY(left) + SIMILARITY(right) - SIMILARITY(parent)
+
+
+  EXAMPLE: the six residuals from above, with LAMBDA = 0.
+
+    parent  +5,+3,+4,-2,-6,-4   sum =   0, n = 6  ->    0 / 6 =  0
+
+    good    +5,+3,+4            sum =  12, n = 3  ->  144 / 3 = 48
+            -2,-6,-4            sum = -12, n = 3  ->  144 / 3 = 48
+            GAIN = 48 + 48 - 0 = 96
+
+    bad     +5,-6,+4            sum =   3, n = 3  ->    9 / 3 =  3
+            +3,-2,-4            sum =  -3, n = 3  ->    9 / 3 =  3
+            GAIN =  3 +  3 - 0 =  6
+
+
+  ==== When to Stop ====
+  A node becomes a leaf when any of these hold:
+    - MAX_DEPTH is reached.
+    - the node holds too few rows (MIN_CHILD_WEIGHT).
+    - the best GAIN found is below GAMMA, so no split is worth taking.
+
+  ==== The Leaf Weight ====
+  *** WEIGHT = (sum of residuals in the leaf) / (count + LAMBDA)
+
+  With LAMBDA = 0 this is the plain average of the residuals. LAMBDA above 0 pulls the weight toward zero, and it pulls
+  hardest on small leaves, because count is small there.
+
+  The weight is scaled by the learning rate before it reaches the prediction:
+
+  *** pred_i += ETA * WEIGHT
+
+  ETA below 1 makes each tree pay off only part of what is owed. That is why the table above closes the gap in steps
+  instead of in one jump. Recompute every residual, and tree 2 starts the same way.
 
 """

@@ -5,7 +5,7 @@ import requests
 import pandas as pd
 from pandas import DataFrame
 from tabulate import tabulate
-from model import ContractChainLink
+from dto import ContractChainLink
 
 API_KEY = ""
 CONTRACTS_URL = "https://api.massive.com/futures/v1/contracts"  # check exact path in docs
