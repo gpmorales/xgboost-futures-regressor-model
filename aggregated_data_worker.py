@@ -216,8 +216,8 @@ def build_continuous_ohlc_series(product_code, contract_chain: Dict[str, Contrac
     # for each contract slice of data, apply offset using vector operations on dataframe
     sub_df = pd.DataFrame(results)
     ohlc_cols = ['open', 'high', 'low', 'close']
-    sub_df[ohlc_cols] -= contract_chain[contract_ticker].price_offset
-    sub_df['dollar_volume'] -= contract_chain[contract_ticker].price_offset * sub_df['volume']
+    sub_df[ohlc_cols] -= contract_chain_link.price_offset
+    sub_df['dollar_volume'] -= contract_chain_link.price_offset * sub_df['volume']
 
     # Stack contract data
     df = pd.concat([df, sub_df])
@@ -229,7 +229,7 @@ def build_continuous_ohlc_series(product_code, contract_chain: Dict[str, Contrac
   df = df.sort_values("window_start").reset_index(drop=True)
 
   print(f'\n<<< Continuous OHLC series built for Contract >>>')
-  print(tabulate([product_code, len(df)], headers=["Contract", "Row Count"], tablefmt="fancy_grid"))
+  print(tabulate([[product_code, len(df)]], headers=["Contract", "Row Count"], tablefmt="fancy_grid"))
   return df
 
 
@@ -272,7 +272,7 @@ def build_input_features(ohlc_series: DataFrame, contract_chain: dict) -> DataFr
 
   # Each slice ends on the day we switch contracts, so this counts down to the
   # switch rather than to the contract's true expiry five business days later.
-  slice_ends = pd.to_datetime(pd.Series([dates[1] for dates in contract_chain.values()]))
+  slice_ends = pd.to_datetime(pd.Series([contract_chain_link.end_date for contract_chain_link in contract_chain.values()]))
   session_end = pd.to_datetime(ohlc_series["session_end_date"])
   positions = pd.Series(slice_ends.searchsorted(session_end)).clip(upper=len(slice_ends) - 1)
   next_switch = slice_ends.to_numpy()[positions.to_numpy()]
