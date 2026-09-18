@@ -1,13 +1,18 @@
 import sys
+from typing import Dict
 
 import requests
 import pandas as pd
 from pandas import DataFrame
+from tabulate import tabulate
+from model import ContractChainLink
 
 API_KEY = ""
 CONTRACTS_URL = "https://api.massive.com/futures/v1/contracts"  # check exact path in docs
 AGGS_URL = "https://api.massive.com/futures/v1/aggs"
 ROLL_BUSINESS_DAYS = 5  # switch to the next contract this many business days before expiry
+ROLLING_WINDOWS = (5, 15, 60, 240)
+
 
 """
   Returns the minimal set of contracts covering [start_date, end_date], as a map of
@@ -26,7 +31,7 @@ ROLL_BUSINESS_DAYS = 5  # switch to the next contract this many business days be
   Each slice ends ROLL_BUSINESS_DAYS before that contract's `last_trade_date`, and the next
   slice picks up the following day. See CAVEATS.md #1.
 """
-def get_product_contract_chain(product_code, start_date, end_date) -> dict:
+def build_contract_chain(product_code, start_date, end_date, bar_resolution="1min") -> Dict[str, ContractChainLink]:
   params = {
     "product_code": product_code,
     "limit": 1000,
@@ -68,10 +73,25 @@ def get_product_contract_chain(product_code, start_date, end_date) -> dict:
   interval_starts = rolled_back_end_dates.shift(1) + pd.Timedelta(days=1)
   interval_starts.iloc[0] = pd.Timestamp(start_date)
 
-  return {
+  # Stitch together contract slices (offset not included yet)
+  basic_contract_chain: Dict = {
     ticker: (start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d"))
     for ticker, start, end in zip(contracts["ticker"], interval_starts, interval_ends)
   }
+
+  # Compute the offset to ensure normalized ohlc values
+  price_offsets = compute_contract_price_offset(contract_chain=basic_contract_chain, resolution=bar_resolution)
+
+  # Build contract chain with offset prices included
+  product_contract_chain: Dict[str, ContractChainLink] = {
+    ticker: ContractChainLink(start_date, end_date, price_offsets[ticker])
+    for ticker, (start_date, end_date) in basic_contract_chain.items()
+  }
+
+  print(f'<<< {product_code} Contract Chain from {start_date} to {end_date} >>>')
+  print(tabulate([(k, v.start_date, v.end_date, v.price_offset) for k, v in product_contract_chain.items()], headers=["Contract", "Start Date", "End Date", "Price Offset"], tablefmt="fancy_grid"))
+
+  return product_contract_chain
 
 
 """
@@ -89,15 +109,18 @@ def get_product_contract_chain(product_code, start_date, end_date) -> dict:
 
   Costs 2 requests per switch. See CAVEATS.md #2.
 """
-def compute_contract_price_offset(contract_chain, resolution="1min") -> dict:
-  price_offsets = {
-    list(contract_chain.keys())[0]: 0
-  }
+def compute_contract_price_offset(contract_chain, resolution="1min") -> Dict[str, float]:
+  price_offsets = {}
 
   contract_chain_entries = list(contract_chain.items())
-  for i in range(1, len(contract_chain_entries)):
+  for i in range(len(contract_chain_entries)):
     curr_ticker, curr_date_range = contract_chain_entries[i]
     prev_ticker, prev_date_range = contract_chain_entries[i - 1]
+
+    # Oldest contract will keep true values
+    if i == 0:
+      price_offsets[curr_ticker] = 0
+      continue
 
     # compute delta at the prev_tickers close date
     prev_contract_data = requests.get(
@@ -156,24 +179,23 @@ def compute_contract_price_offset(contract_chain, resolution="1min") -> dict:
   Returns the bars sorted by `window_start`, with `window_start` converted from nanoseconds
   to datetime, or an empty frame if no contract returned data.
 """
-def build_continuous_ohlc_series(contract_chain, resolution="1min", limit=5_000) -> DataFrame:
-
-  # Compute the offset to ensure normalized ohlc values
-  contract_price_offsets = compute_contract_price_offset(contract_chain=contract_chain, resolution=resolution)
-
+def build_continuous_ohlc_series(product_code, contract_chain: Dict[str, ContractChainLink], resolution="1min", limit=5_000) -> DataFrame:
   df = pd.DataFrame()
   contract_chain_entries = list(contract_chain.items())
-  for i, (contract_ticker, contract_date_range) in enumerate(contract_chain_entries):
+  for i, (contract_ticker, contract_chain_link) in enumerate(contract_chain_entries):
 
-    next_contract_start_date =\
-      contract_chain_entries[i + 1][1][0] if i < len(contract_chain_entries) - 1 \
-        else (pd.Timestamp(contract_date_range[1]) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    # To ensure we include the entire last day of data for the current contract, set window.end to the next contract start date (its the day after, so LT works perf)
+    if i < len(contract_chain_entries) - 1:
+      next_contract_chain_link = contract_chain_entries[i + 1][1]
+      next_contract_start_date = next_contract_chain_link.start_date
+    else:
+      next_contract_start_date = contract_chain_link.end_date
 
     url = f"{AGGS_URL}/{contract_ticker}"
     params = {
       "resolution": resolution,
       "limit": limit,
-      "window_start.gte": contract_date_range[0],
+      "window_start.gte": contract_chain_link.start_date,
       "window_start.lt": next_contract_start_date,
       "sort": "window_start.asc",
       "apiKey": API_KEY,
@@ -194,8 +216,8 @@ def build_continuous_ohlc_series(contract_chain, resolution="1min", limit=5_000)
     # for each contract slice of data, apply offset using vector operations on dataframe
     sub_df = pd.DataFrame(results)
     ohlc_cols = ['open', 'high', 'low', 'close']
-    sub_df[ohlc_cols] -= contract_price_offsets[contract_ticker]
-    sub_df['dollar_volume'] -= contract_price_offsets[contract_ticker] * sub_df['volume']
+    sub_df[ohlc_cols] -= contract_chain[contract_ticker].price_offset
+    sub_df['dollar_volume'] -= contract_chain[contract_ticker].price_offset * sub_df['volume']
 
     # Stack contract data
     df = pd.concat([df, sub_df])
@@ -205,6 +227,9 @@ def build_continuous_ohlc_series(contract_chain, resolution="1min", limit=5_000)
 
   df["window_start"] = pd.to_datetime(df["window_start"], unit="ns")
   df = df.sort_values("window_start").reset_index(drop=True)
+
+  print(f'\n<<< Continuous OHLC series built for Contract >>>')
+  print(tabulate([product_code, len(df)], headers=["Contract", "Row Count"], tablefmt="fancy_grid"))
   return df
 
 
@@ -229,51 +254,49 @@ def build_continuous_ohlc_series(contract_chain, resolution="1min", limit=5_000)
   Leading rows are NaN wherever a window has no history behind it yet, up to 240 rows for the
   widest one. XGBoost handles NaN natively, so they can stay.
 """
-def build_input_features(df: DataFrame, contract_chain: dict) -> DataFrame:
-  ROLLING_WINDOWS = (5, 15, 60, 240)
-
-  window_start_et = df["window_start"].dt.tz_localize("UTC").dt.tz_convert("America/New_York")
+def build_input_features(ohlc_series: DataFrame, contract_chain: dict) -> DataFrame:
+  window_start_et = ohlc_series["window_start"].dt.tz_localize("UTC").dt.tz_convert("America/New_York")
 
   # Zero denominators would yield inf, which XGBoost cannot split on. NaN it can.
-  volume = df["volume"].replace(0, float("nan"))
-  transactions = df["transactions"].replace(0, float("nan"))
-  bar_range = (df["high"] - df["low"]).replace(0, float("nan"))
+  volume = ohlc_series["volume"].replace(0, float("nan"))
+  transactions = ohlc_series["transactions"].replace(0, float("nan"))
+  bar_range = (ohlc_series["high"] - ohlc_series["low"]).replace(0, float("nan"))
 
   # Shift rows so that each row in prev_close , for some index i, is equal to close[i - 1]
-  prev_close = df["close"].shift(1)
-  returns = df["close"] / prev_close - 1
+  prev_close = ohlc_series["close"].shift(1)
+  returns = ohlc_series["close"] / prev_close - 1
 
   # Read the session start directly off the data,
   # Creates a column where the session open is the date for each row in the bucket
-  session_open = df.groupby("session_end_date")["window_start"].transform("min")
+  session_open = ohlc_series.groupby("session_end_date")["window_start"].transform("min")
 
   # Each slice ends on the day we switch contracts, so this counts down to the
   # switch rather than to the contract's true expiry five business days later.
   slice_ends = pd.to_datetime(pd.Series([dates[1] for dates in contract_chain.values()]))
-  session_end = pd.to_datetime(df["session_end_date"])
+  session_end = pd.to_datetime(ohlc_series["session_end_date"])
   positions = pd.Series(slice_ends.searchsorted(session_end)).clip(upper=len(slice_ends) - 1)
   next_switch = slice_ends.to_numpy()[positions.to_numpy()]
 
   features = {
     "return": returns,
-    "range": bar_range / df["close"],
-    "body": (df["close"] - df["open"]) / df["close"],
-    "close_position": (df["close"] - df["low"]) / bar_range,
-    "gap": df["open"] / prev_close - 1,
+    "range": bar_range / ohlc_series["close"],
+    "body": (ohlc_series["close"] - ohlc_series["open"]) / ohlc_series["close"],
+    "close_position": (ohlc_series["close"] - ohlc_series["low"]) / bar_range,
+    "gap": ohlc_series["open"] / prev_close - 1,
     "avg_trade_size": volume / transactions,
-    "vwap_gap": (df["dollar_volume"] / volume - df["close"]) / df["close"],
-    "vol_ratio": volume / df["volume"].rolling(60).mean(),
+    "vwap_gap": (ohlc_series["dollar_volume"] / volume - ohlc_series["close"]) / ohlc_series["close"],
+    "vol_ratio": volume / ohlc_series["volume"].rolling(60).mean(),
     "minute_of_day": window_start_et.dt.hour * 60 + window_start_et.dt.minute,
     "day_of_week": window_start_et.dt.dayofweek,
-    "minutes_since_session_open": (df["window_start"] - session_open).dt.total_seconds() // 60,
+    "minutes_since_session_open": (ohlc_series["window_start"] - session_open).dt.total_seconds() // 60,
     "days_to_expiry": (next_switch - session_end).dt.days,
   }
 
   for window in ROLLING_WINDOWS:
     features[f"volatility_{window}"] = returns.rolling(window).std()
-    features[f"momentum_{window}"] = df["close"] / df["close"].shift(window) - 1
+    features[f"momentum_{window}"] = ohlc_series["close"] / ohlc_series["close"].shift(window) - 1
 
-  return pd.DataFrame(features, index=df.index)
+  return pd.DataFrame(features, index=ohlc_series.index)
 
 
 def main(argv=None):
@@ -284,13 +307,14 @@ def main(argv=None):
   product_code = "YM"
 
   # Grab the chain of contract tickers and corresponding date ranges
-  contract_chain = get_product_contract_chain(product_code, start_date, end_date)
+  contract_chain = build_contract_chain(product_code, start_date, end_date)
 
-  continuous_ohlc_series = build_continuous_ohlc_series(contract_chain, resolution=bar_resolution)
-  #contract_data_series = pd.read_csv(f'./historical_data/{product_code}-FROM-{start_date}-TO-{end_date}.csv')
+  continuous_ohlc_series = build_continuous_ohlc_series(product_code, contract_chain, resolution=bar_resolution)
+  continuous_ohlc_series.to_csv(f'./historical_data/{product_code}-FROM-{start_date}-TO-{end_date}-SERIES.csv', index=False)
+  #continuous_ohlc_series = pd.read_csv(f'./historical_data/{product_code}-FROM-{start_date}-TO-{end_date}.csv')
 
   training_data = build_input_features(continuous_ohlc_series, contract_chain)
-  training_data.to_csv(f'./historical_data/{product_code}-FROM-{start_date}-TO-{end_date}-FEATURES.csv', index=False)
+  training_data.to_csv(f'./historical_data/{product_code}-FROM-{start_date}-TO-{end_date}-TRAINING.csv', index=False)
 
 
 if __name__ == "__main__":
