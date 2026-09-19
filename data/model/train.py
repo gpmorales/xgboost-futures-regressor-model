@@ -140,13 +140,13 @@
     for k = 1..K:
         for each i:   res_i = y_i - pred_i          # compute the residuals (targets) for each row in this tree
         build tree_k from (X_i, res_i) over all i   # train the current tree, splits chosen by GAIN (dep on residual)
-        for each i:   pred_i += ETA * tree_k(X_i)   # X_i falls to a leaf, take its weight (3)
+        for each i:   pred_i += ETA * tree_k(X_i)   # X_i falls to a leaf, take its weight (***)
 
   NOTE:
   TABLE I follows one iteration with 1 input vector X_i = <x1, x2, x3,..., xi> and Y_i.
   There are N rows , all used compute residual_i, to build tree_k, and then compute the next prediction_i
 
-  *** PRED_I = BASE_SCORE + ETA*tree_1(X_i) + ETA*tree_2(X_i) + ... + ETA*tree_k(X_i)      (3)
+  *** PRED_I = BASE_SCORE + ETA*tree_1(X_i) + ETA*tree_2(X_i) + ... + ETA*tree_k(X_i)      (***)
                             ^^^^^^^^^^^^^^^^^^^^ the sum runs over TREES (k), never over rows (i), and X_i is one row
 
   The two lines do different jobs:
