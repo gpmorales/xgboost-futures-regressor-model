@@ -94,7 +94,10 @@ def build_contract_chain(product_code, start_date, end_date, bar_resolution="1mi
   }
 
   print(f'<<< {product_code} Contract Chain from {start_date} to {end_date} >>>')
-  print(tabulate([(k, v.start_date, v.end_date, v.price_offset) for k, v in product_contract_chain.items()], headers=["Contract", "Start Date", "End Date", "Price Offset"], tablefmt="fancy_grid"))
+  print(
+    tabulate([(k, v.start_date, v.end_date, v.price_offset) for k, v in product_contract_chain.items()],
+    headers=["Contract", "Start Date", "End Date", "Price Offset"], tablefmt="fancy_grid")
+  )
 
   return product_contract_chain
 
@@ -304,9 +307,9 @@ def build_input_features(ohlc_series: DataFrame, contract_chain: dict) -> DataFr
     # polars weekday() counts 1=Monday, pandas dayofweek counted 0=Monday
     (window_start_et.dt.weekday() - 1).alias("day_of_week"),
     ((pl.col("window_start") - session_open).dt.total_minutes()).alias("minutes_since_session_open"),
+    returns.shift(-1).alias("next_return"),
   ).with_columns(
     (next_switch - session_end).dt.total_days().alias("days_to_expiry"),
-    returns.shift(1).alias("next_return")
   )
 
   rolling_features = []
