@@ -1,3 +1,8 @@
+import xgboost as xgb
+import polars as pl
+import sys
+from tabulate import tabulate
+
 """
   ============== XGBoost ML Model ==============
 
@@ -162,3 +167,124 @@
   Note that pred_i is per row, not summed across rows. The i is the row index.
 
 """
+
+def train(
+  input_features_path: str,
+  residual_regularizer_lambda: int,
+  split_gain_minimum: float,
+  max_tree_depth: int,
+  learning_rate_eta: float = 0.05,
+  max_trees: int = 2000,
+  validation_fraction: float = 0.2,
+  early_stopping_rounds: int = 50,
+  minimum_leaf_size: int = 200
+):
+
+  # Prepare training data
+  input_features_df = pl.read_parquet(input_features_path)
+
+  true_return = input_features_df['next_return']  # Yi
+  input_features_df.drop_in_place('next_return')  # Xi
+
+  # These rows are a time series, so the split is CHRONOLOGICAL, never random. A random split
+  # puts future bars in the training set and past bars in validation, so the model is scored on
+  # data it already saw the other side of. The score comes out good and means nothing.
+  split_at = int(input_features_df.height * (1 - validation_fraction))
+  train_features, validation_features = input_features_df[:split_at], input_features_df[split_at:]
+  train_returns, validation_returns = true_return[:split_at], true_return[split_at:]
+
+  # Set parameters
+  model = xgb.XGBRegressor(
+    n_estimators=max_trees,                     # K, the hard cap on tree count
+    learning_rate=learning_rate_eta,            # ETA
+    max_depth=max_tree_depth,                   # MAX_DEPTH
+    reg_lambda=residual_regularizer_lambda,     # LAMBDA
+    gamma=split_gain_minimum,                   # GAMMA
+    objective='reg:squarederror',               # makes res_i = y_i - pred_i the negative gradient
+    tree_method='hist',                         # bin features before scanning thresholds
+    eval_metric='rmse',
+    early_stopping_rounds=early_stopping_rounds,
+    n_jobs=-1,                                  # CUDA is unavailable on macOS, so use every CPU core
+    min_child_weight=minimum_leaf_size
+  )
+
+  # n_estimators is only a ceiling. Training stops once validation RMSE has not improved for
+  # early_stopping_rounds trees, and best_iteration records where that happened.
+  model.fit(
+    train_features,
+    train_returns,
+    eval_set=[(train_features, train_returns), (validation_features, validation_returns)],
+    verbose=False,
+  )
+
+  print_learning_curve(model, train_returns, validation_returns, max_trees)
+  return model
+
+
+"""
+  Prints the per-tree learning curve, with RMSE rescaled to R^2 x 100 so the numbers are readable.
+
+  RMSE alone cannot be compared across the two columns. The train and validation slices cover
+  different stretches of the year, so their labels have different spreads, and the slice with
+  smaller moves posts a smaller error whether or not the model knows anything.
+
+  Dividing by std(y) removes that. std(y) is the error of a model that always predicts the mean,
+  so it is the no-skill score for that slice. ddof=0 divides by n, matching how RMSE averages.
+
+  *** R^2 = 1 - (RMSE / std(y))^2      0 means no better than predicting the mean, 100 is perfect
+
+  Read the two columns against each other. Train climbing while validation falls is overfitting:
+  every tree past the validation low is fitting noise. Both columns going flat means no legal
+  split is left, usually MIN_CHILD_WEIGHT or MAX_DEPTH, and every later tree is a zero-weight stump.
+"""
+def print_learning_curve(model, train_returns, validation_returns, max_trees):
+  evaluation = model.evals_result()
+  train_rmse, validation_rmse = evaluation['validation_0']['rmse'], evaluation['validation_1']['rmse']
+  train_std, validation_std = train_returns.std(ddof=0), validation_returns.std(ddof=0)
+  best_tree, trees_built = model.best_iteration, len(train_rmse)
+
+  print(f'\nstd(y) train = {train_std:.9f}    std(y) valid = {validation_std:.9f}   <- constant, the no-skill error')
+
+  milestones = sorted({0, 1, 2, 5, 10, 25, 50, 100, 200, 400, 800, best_tree, trees_built - 1})
+  rows = [
+    [
+      tree,
+      f'{train_rmse[tree]:.9f}',
+      f'{(1 - (train_rmse[tree] / train_std) ** 2) * 100:+.4f}',
+      f'{validation_rmse[tree]:.9f}',
+      f'{(1 - (validation_rmse[tree] / validation_std) ** 2) * 100:+.4f}',
+      '<- best holdout' if tree == best_tree else '',
+    ]
+    for tree in milestones if tree < trees_built
+  ]
+
+  # disable_numparse keeps tabulate from re-parsing the formatted strings and stripping the sign and trailing zeros
+  print(tabulate(
+    rows,
+    headers=['tree', 'train RMSE', 'train R2x100', 'valid RMSE', 'valid R2x100', ''],
+    tablefmt='simple',
+    colalign=('right', 'right', 'right', 'right', 'right', 'left'),
+    disable_numparse=True,
+  ))
+  print(f'\nstopped at tree {best_tree} of {max_trees}, validation R^2 x 100 = {(1 - (model.best_score / validation_std) ** 2) * 100:+.4f}')
+
+def main(argv=None):
+  start_date = "2025-01-01"
+  end_date = "2026-01-01"
+  bar_resolution = "1min"
+  product_code = "YM"
+
+  train(
+    input_features_path=f'../training_data/{product_code}-FROM-{start_date}-TO-{end_date}-TRAINING.parquet',
+    max_tree_depth=5,
+    max_trees=500,
+    residual_regularizer_lambda=1,
+    split_gain_minimum=0.0,
+    learning_rate_eta=0.05,
+    minimum_leaf_size=300
+  )
+
+
+
+if __name__ == "__main__":
+  sys.exit(main())

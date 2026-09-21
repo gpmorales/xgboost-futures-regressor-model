@@ -258,16 +258,50 @@ def build_continuous_ohlc_series(product_code, contract_chain: Dict[str, Contrac
   and the `contract_chain` map of ticker -> (start, end) from `get_product_contract_chain`.
 
   Every feature is a ratio or a difference, so absolute price levels never reach the model.
-  That matters for XGBoost, which splits on fixed thresholds and cannot generalise a rule like `close > 41457`
-  to price ranges it never saw in training.
+  That matters for XGBoost, which splits on fixed thresholds and cannot generalise a rule like `close > 41457` to price ranges it never saw in training.
 
   The stitching offset is still required. Inside a single contract it cancels, since `close`
   and `prev_close` carry the same offset. At a contract switch it does not: `return`, `gap`
   and `momentum_N` compare bars from two different contracts, and any rolling window spanning
   a switch reads both sides.
 
-  Leading rows are null wherever a window has no history behind it yet, up to 240 rows for the
-  widest one. XGBoost reads a polars null as missing, so they can stay.
+  Leading rows are null wherever a window has no history behind it yet, up to 240 rows for the widest one. XGBoost reads a polars null as missing, so they can stay.
+  
+  Features:
+  
+  ┌────────────────────────────┬────────────────────────────────────────────┬─────────────────────────────────────────────────────────────────────────┐
+  │          Feature           │                  Formula                   │                                           Comments                      │
+  ├────────────────────────────┼────────────────────────────────────────────┼─────────────────────────────────────────────────────────────────────────┤
+  │ return                     │ close / prev_close - 1                     │ Core signal. Scale-free, so the offset never affects it.                │
+  ├────────────────────────────┼────────────────────────────────────────────┼─────────────────────────────────────────────────────────────────────────┤
+  │ range                      │ (high - low) / close                       │ How much the bar moved. Wide = active minute.                           │
+  ├────────────────────────────┼────────────────────────────────────────────┼─────────────────────────────────────────────────────────────────────────┤
+  │ body                       │ (close - open) / close                     │ Net direction within the bar. Sign matters.                             │
+  ├────────────────────────────┼────────────────────────────────────────────┼─────────────────────────────────────────────────────────────────────────┤
+  │ close_position             │ (close - low) / (high - low)               │ 0 = closed at the low, 1 = at the high. Guard against high == low       │
+  ├────────────────────────────┼────────────────────────────────────────────┼─────────────────────────────────────────────────────────────────────────┤
+  │ gap                        │ open / prev_close - 1                      │ Jump between bars. Non-zero mostly at session breaks.                   │
+  ├────────────────────────────┼────────────────────────────────────────────┼─────────────────────────────────────────────────────────────────────────┤
+  │ avg_trade_size             │ volume / transactions                      │ Many small trades vs few large ones. Guard transactions == 0.           │
+  ├────────────────────────────┼────────────────────────────────────────────┼─────────────────────────────────────────────────────────────────────────┤
+  │ vwap_gap                   │ (dollar_volume / volume - close) / close   │ Where the average trade sat relative to the close. Guard volume == 0.   │
+  ├────────────────────────────┼────────────────────────────────────────────┼─────────────────────────────────────────────────────────────────────────┤
+  │ vol_ratio                  │ volume / rolling_mean(volume, 60)          │ Volume vs its recent norm. Ratio, so contract size differences cancel.  │
+  ├────────────────────────────┼────────────────────────────────────────────┼─────────────────────────────────────────────────────────────────────────┤
+  │ volatility                 │ rolling_std(return, N)                     │ N in 5, 15, 60, 240. One column per N.                                  │
+  ├────────────────────────────┼────────────────────────────────────────────┼─────────────────────────────────────────────────────────────────────────┤
+  │ momentum                   │ close / close.shift(N) - 1                 │ N in 5, 15, 60, 240. Same as return at N=1.                             │
+  ├────────────────────────────┼────────────────────────────────────────────┼─────────────────────────────────────────────────────────────────────────┤
+  │ minute_of_day              │ window_start hour × 60 + minute, in ET     │ Convert from UTC first.                                                 │
+  ├────────────────────────────┼────────────────────────────────────────────┼─────────────────────────────────────────────────────────────────────────┤
+  │ day_of_week                │ window_start.dayofweek, in ET              │ Integer 0-6.                                                            │
+  ├────────────────────────────┼────────────────────────────────────────────┼─────────────────────────────────────────────────────────────────────────┤
+  │ minutes_since_session_open │ minutes since 6:00 p.m. ET the previous    │ Sessions cross midnight, so this differs from minute_of_day.            │
+  │                            │ day                                        │                                                                         │
+  ├────────────────────────────┼────────────────────────────────────────────┼─────────────────────────────────────────────────────────────────────────┤
+  │ days_to_expiry             │ last_trade_date - session_end_date, in     │ From your contract chain. Explains volume ramping up near a switch.     │
+  │                            │ days                                       │                                                                         │
+  └────────────────────────────┴────────────────────────────────────────────┴─────────────────────────────────────────────────────────────────────────┘
 """
 def build_input_features(ohlc_series: DataFrame, contract_chain: dict) -> DataFrame:
   window_start_et = pl.col("window_start").dt.replace_time_zone("UTC").dt.convert_time_zone("America/New_York")
@@ -317,25 +351,26 @@ def build_input_features(ohlc_series: DataFrame, contract_chain: dict) -> DataFr
     rolling_features.append(returns.rolling_std(window_size=window).alias(f"volatility_{window}"))
     rolling_features.append((pl.col("close") / pl.col("close").shift(window) - 1).alias(f"momentum_{window}"))
 
-  return features.hstack(ohlc_series.select(rolling_features))
+  # Drop final row (has not predicted next return)
+  return features.hstack(ohlc_series.select(rolling_features)).filter(pl.col('next_return').is_not_null())
 
 
 def main(argv=None):
   # Example
-  start_date = "2025-01-01"
-  end_date = "2026-01-01"
-  bar_resolution = "1min"
+  start_date = "2024-10-01"
+  end_date = "2026-09-02"
   product_code = "YM"
+  bar_resolution = "1min"
 
   # Grab the chain of contract tickers and corresponding date ranges
-  contract_chain = build_contract_chain(product_code, start_date, end_date)
+  contract_chain = build_contract_chain(product_code, start_date, end_date, bar_resolution)
 
-  #continuous_ohlc_series = build_continuous_ohlc_series(product_code, contract_chain, resolution=bar_resolution)
-  #continuous_ohlc_series.write_parquet(f'./historical_data/{product_code}-FROM-{start_date}-TO-{end_date}-SERIES.parquet')
-  continuous_ohlc_series = pl.read_parquet(f'../historical_data/{product_code}-FROM-{start_date}-TO-{end_date}-SERIES.parquet')
+  continuous_ohlc_series = build_continuous_ohlc_series(product_code, contract_chain, bar_resolution)
+  continuous_ohlc_series.write_parquet(f'./historical_data/{product_code}-{start_date}--{end_date}-{bar_resolution}.parquet')
+  #continuous_ohlc_series = pl.read_parquet(f'../historical_data/{product_code}-FROM-{start_date}-TO-{end_date}.parquet')
 
-  training_data = build_input_features(continuous_ohlc_series, contract_chain)
-  #training_data.write_parquet(f'./historical_data/{product_code}-FROM-{start_date}-TO-{end_date}-TRAINING.parquet')
+  #training_data = build_input_features(continuous_ohlc_series, contract_chain)
+  #training_data.write_parquet(f'./historical_data/{product_code}-{start_date}--{end_date}-{bar_resolution}.parquet')
 
 
 if __name__ == "__main__":
