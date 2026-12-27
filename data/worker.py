@@ -14,7 +14,6 @@ AGGS_URL = "https://api.massive.com/futures/v1/aggs"
 ROLL_BUSINESS_DAYS = 5  # switch to the next contract this many business days before expiry
 ROLLING_WINDOWS = (5, 15, 60, 240)
 
-
 """
   Returns the minimal set of contracts covering [start_date, end_date], as a map of
   ticker -> (slice_start, slice_end). The slices are contiguous and do not overlap, so
@@ -335,7 +334,7 @@ def build_input_features(ohlc_series: DataFrame, contract_chain: dict) -> DataFr
     (pl.col("open") / prev_close - 1).alias("gap"),
     (volume / transactions).alias("avg_trade_size"),
     ((pl.col("dollar_volume") / volume - pl.col("close")) / pl.col("close")).alias("vwap_gap"),
-    (volume / pl.col("volume").rolling_mean(window_size=60)).alias("vol_ratio"),
+    (volume / pl.col("volume").rolling_mean(window_size=60)).alias("volume_ratio"),
     # cast first: dt.hour() is Int8, so hour * 60 overflows past 02:00
     (window_start_et.dt.hour().cast(pl.Int32) * 60 + window_start_et.dt.minute()).alias("minute_of_day"),
     # polars weekday() counts 1=Monday, pandas dayofweek counted 0=Monday

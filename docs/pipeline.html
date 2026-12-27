@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>futures-trading-model · pipeline</title>
+<style>
+  :root { --ink:#1d2939; --muted:#667085; --line:#98a2b3; }
+  body { margin:0; font-family: Inter, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; color:var(--ink);
+         background:#f5f6f8; background-image: radial-gradient(#d5d9e0 1px, transparent 1px); background-size:18px 18px; }
+  header { max-width:1330px; margin:28px auto 8px; padding:0 16px; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  header p { margin:0; color:var(--muted); font-size:13px; }
+  .canvas { max-width:1330px; margin:0 auto 32px; padding:0 16px; }
+  svg { width:100%; height:auto; display:block; }
+  .legend { display:flex; gap:18px; font-size:12px; color:var(--muted); margin-top:10px; }
+  .legend span::before { content:""; display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:6px; vertical-align:-1px; background:var(--c); }
+</style>
+</head>
+<body>
+<header>
+  <h1>XGBoost futures model — pipeline</h1>
+  <p>YM (Dow futures) 1-minute bars → continuous series → features → XGBoost → score</p>
+</header>
+<div class="canvas">
+  <svg id="d" viewBox="0 0 1330 770" xmlns="http://www.w3.org/2000/svg"></svg>
+  <div class="legend">
+    <span style="--c:#98a2b3">External API</span>
+    <span style="--c:#3b6ef5">Processing step</span>
+    <span style="--c:#f59e0b">Data file</span>
+    <span style="--c:#7c3aed">Model</span>
+    <span style="--c:#12b76a">Evaluation</span>
+  </div>
+</div>
+<script>
+const NS = "http://www.w3.org/2000/svg";
+const svg = document.getElementById("d");
+const KIND = {
+  api:   { c:"#98a2b3", tag:"API" },
+  step:  { c:"#3b6ef5", tag:"STEP" },
+  file:  { c:"#f59e0b", tag:"FILE" },
+  model: { c:"#7c3aed", tag:"MODEL" },
+  eval:  { c:"#12b76a", tag:"EVAL" },
+};
+const W = 230, H = 130, COL = [30, 290, 550, 810, 1070], ROW1 = 170, ROW2 = 480, ROW2_TOP = ROW2 - 40;
+
+function el(name, attrs, parent = svg) {
+  const e = document.createElementNS(NS, name);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  parent.appendChild(e);
+  return e;
+}
+function text(x, y, s, style) {
+  const t = el("text", { x, y, ...style });
+  t.textContent = s;
+  return t;
+}
+
+// arrowhead
+const defs = el("defs", {});
+const m = el("marker", { id:"arrow", viewBox:"0 0 10 10", refX:9, refY:5, markerWidth:7, markerHeight:7, orient:"auto-start-reverse" }, defs);
+el("path", { d:"M0,0 L10,5 L0,10 z", fill:"#667085" }, m);
+const sh = el("filter", { id:"shadow", x:"-10%", y:"-10%", width:"120%", height:"130%" }, defs);
+el("feDropShadow", { dx:0, dy:1, stdDeviation:1.5, "flood-color":"#101828", "flood-opacity":0.08 }, sh);
+
+function container(x, y, w, h, label) {
+  el("rect", { x, y, width:w, height:h, rx:12, fill:"#ffffff", "fill-opacity":0.55, stroke:"#c7ccd5", "stroke-dasharray":"6 4" });
+  text(x + 16, y + 24, label, { "font-size":12, "font-weight":600, fill:"#475467" });
+}
+
+function node(x, y, kind, title, code, lines, h = H) {
+  const k = KIND[kind];
+  const g = el("g", { filter:"url(#shadow)" });
+  el("rect", { x, y, width:W, height:h, rx:8, fill:"#fff", stroke:"#d0d5dd" }, g);
+  el("path", { d:`M${x+8},${y} H${x+W-8} Q${x+W},${y} ${x+W},${y+8} V${y+5} H${x} V${y+8} Q${x},${y} ${x+8},${y} z`, fill:k.c }, g);
+  text(x + 14, y + 27, title, { "font-size":13.5, "font-weight":650, fill:"#1d2939" });
+  text(x + W - 14, y + 27, k.tag, { "font-size":9.5, "font-weight":700, fill:k.c, "text-anchor":"end", "letter-spacing":".06em" });
+  text(x + 14, y + 45, code, { "font-size":10.5, fill:"#475467", "font-family":"SFMono-Regular, Menlo, Consolas, monospace" });
+  lines.forEach((s, i) => text(x + 14, y + 66 + i * 17, s, { "font-size":11.5, fill:"#667085" }));
+}
+
+function arrow(points, dashed = false) {
+  el("polyline", { points:points.map(p => p.join(",")).join(" "), fill:"none", stroke:"#667085", "stroke-width":1.5,
+    "marker-end":"url(#arrow)", ...(dashed ? { "stroke-dasharray":"4 4" } : {}) });
+}
+
+// ── containers
+container(15, 130, 1300, 200, "data/worker.py  ·  Stage 1 — build one continuous price series");
+container(15, ROW2_TOP, 515, 200, "data/worker.py  ·  Stage 2 — features");
+container(540, ROW2_TOP, 775, 200, "model/train.py  ·  Stage 3 — train and score");
+
+// ── stage 1
+node(680, 20, "api", "Massive API", "GET /futures/v1/aggs", ["1-minute OHLCV bars per ticker"], 80);
+node(COL[0], ROW1, "api",  "Massive API", "GET /futures/v1/contracts", ["Every YM contract alive in", "[start_date, end_date]"]);
+node(COL[1], ROW1, "step", "Contract chain", "build_contract_chain()", ["Drop multi-leg rows (YMM3-YMH4)", "Roll 5 business days pre-expiry", "One contract per day, no overlap"]);
+node(COL[2], ROW1, "step", "Price offsets", "compute_contract_price_offset()", ["Price gap at each contract switch", "Running total, subtracted later"]);
+node(COL[3], ROW1, "step", "Continuous series", "build_continuous_ohlc_series()", ["Fetch 1-min bars per slice", "Back-adjust OHLC + dollar volume", "No fake jumps at rollovers"]);
+node(COL[4], ROW1, "file", "Series file", "historical_data/", ["YM-…-SERIES.parquet", "Continuous 1-min OHLCV"]);
+
+// ── stage 2
+node(COL[0], ROW2, "step", "Input features", "build_input_features()", ["Bar: return, range, body, gap", "Volume ratio, VWAP gap, time", "Volatility + momentum 5/15/60/240", "Target: next_return"]);
+node(COL[1], ROW2, "file", "Training file", "training_data/", ["YM-…-TRAINING.parquet", "One row per minute"]);
+
+// ── stage 3
+node(COL[2], ROW2, "step",  "Chronological split", "train()", ["First 80% train, last 20% valid", "Never random: no future leakage"]);
+node(COL[3], ROW2, "model", "XGBoost regressor", "xgb.XGBRegressor", ["depth 5 · eta 0.05 · lambda 1", "min_child_weight 300", "≤500 trees, early stop at 50"]);
+node(COL[4], ROW2, "eval",  "Evaluate", "print_learning_curve()", ["RMSE per tree, train vs valid", "R² = 1 − (RMSE / std(y))²", "0 = no better than the mean"]);
+
+// ── connectors
+const midY1 = ROW1 + H / 2, midY2 = ROW2 + H / 2;
+for (let i = 0; i < 4; i++) arrow([[COL[i] + W, midY1], [COL[i + 1], midY1]]);
+arrow([[720, 100], [720, ROW1]]);
+arrow([[870, 100], [870, ROW1]]);
+// series file (top right) wraps down to input features (bottom left), through the gap between the rows
+const gapY = (ROW1 + H + 30 + ROW2_TOP) / 2;  // midway between the two containers
+arrow([[COL[4] + W / 2, ROW1 + H], [COL[4] + W / 2, gapY], [COL[0] + W / 2, gapY], [COL[0] + W / 2, ROW2_TOP]]);  // stop at the Stage 2 container edge
+for (let i = 0; i < 4; i++) arrow([[COL[i] + W, midY2], [COL[i + 1], midY2]]);
+
+// ── result callout
+const cx = 1315 - 490, cy = 675;
+el("rect", { x:cx, y:cy, width:490, height:70, rx:8, fill:"#fffaeb", stroke:"#fec84b" });
+text(cx + 14, cy + 26, "Result: scored under 50% on predicted returns (RMSE → R²)", { "font-size":13, "font-weight":650, fill:"#93370d" });
+text(cx + 14, cy + 48, "1-minute returns are close to noise. An honest experiment, not a trading edge.", { "font-size":11.5, fill:"#b54708" });
+arrow([[COL[4] + W / 2, ROW2 + H], [COL[4] + W / 2, cy]], true);
+</script>
+</body>
+</html>
